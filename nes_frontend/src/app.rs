@@ -4,17 +4,17 @@ mod controller;
 mod debug;
 
 // crate imports
-use crate::app::utils::ROMLoadError;
+use crate::app::utils::file_loading::ROMLoadError;
 use controller::*;
 use debug::*;
+use utils::display::Screen;
+
 use nes_backend::{nes::NES, cpu::disassembler::*};
-use utils::display::{Screen, BasicPixelBuffer};
 
 // std imports
 use std::path::PathBuf;
 
 // third-party imports
-use log::error;
 use egui::Key;
 
 
@@ -88,7 +88,7 @@ impl eframe::App for App {
 
         self.update_controllers(ctx);
 
-        self.main_ui(ctx);        
+        self.main_ui(ctx);
     }
 }
 

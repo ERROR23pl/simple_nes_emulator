@@ -1,17 +1,13 @@
 // module declarations
 pub mod display;
-
-use crate::app::RunningMode;
+pub mod file_loading;
 
 // crate imports
 use super::App;
-use display::BasicPixelBuffer;
-use nes_backend::{cartridge::{self, Cartridge, UnimplementedMapperError}, file_loading::{self, FileDecodingError, INesFile}, nes::NES, rendering::{PatternTable, PixelBuffer}};
-use thiserror::Error;
+use nes_backend::rendering::PatternTable;
 
 // std imports
-use std::{collections::VecDeque, io, path::PathBuf};
-
+use std::{collections::VecDeque};
 
 // third-party imports
 use serde;
@@ -100,28 +96,5 @@ impl App {
         //     }
         // }
     }
-
-    pub fn load_rom(&mut self, path: &PathBuf) -> Result<NES, ROMLoadError> {
-        let file = INesFile::try_new_from_path(path)?;
-        let cart = Cartridge::try_from(&file)?;
-
-        // todo: this is not meant to be done here.
-        // todo: remove this and change the parameter to be &self instead of &mut self
-        self.instructions = Some(cart.disassemble());
-
-        let nes = nes_backend::nes::NES::new(cart);
-        Ok(nes)
-    }
 }
 
-#[derive(Debug, Error)]
-pub enum ROMLoadError {
-    #[error(transparent)]
-    IO(#[from] io::Error),
-
-    #[error(transparent)]
-    FileDecoding(#[from] FileDecodingError),
-
-    #[error(transparent)]
-    UnimplementedMapper(#[from] UnimplementedMapperError),
-}

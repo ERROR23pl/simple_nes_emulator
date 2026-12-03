@@ -20,7 +20,7 @@ pub struct PPU {
     // Object Attribute Memory (OAM, used for sprites AKA foreground graphics)
     pub oam: OAM,
     pub oam_address: u8,
-    sprite_scanline: [OamEntry; 8],
+    sprite_scanline: OamCandidates,
 
     // helper for rendering
     helpers: RenderingHelpers,    
@@ -35,7 +35,7 @@ impl Default for PPU {
 
             oam: OAM::default(),
             oam_address: 0,
-            sprite_scanline: [OamEntry::default(); 8],
+            sprite_scanline: OamCandidates::default(),
 
             helpers: RenderingHelpers::default(),
         }
@@ -219,7 +219,7 @@ pub struct RenderingHelpers {
 	bg_shifter_attrib_hi: u16,
 
     // foreground rendering
-    sprite_count: u8,
+    // sprite_count: u8,
     sprite_shifter_lo: [u8; 8],
     sprite_shifter_hi: [u8; 8],
     sprite_zero_hit_possible: bool,

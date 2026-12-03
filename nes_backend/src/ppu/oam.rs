@@ -80,3 +80,51 @@ impl IndexMut<u8> for OAM {
         }
     }
 }
+
+#[derive(Default, derive_getters::Getters)]
+pub struct OamCandidates {
+    list: [OamEntry; 8],
+    length: u8,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("There are already 8 candidates for drawing on this scanline.")]
+pub struct OamCandidatesFull;
+
+impl OamCandidates {
+    pub fn reset(&mut self) {
+        self.list = [OamEntry::invisible(); 8];
+        self.length = 0;
+    }
+
+    pub fn push(&mut self, value: OamEntry) -> Result<(), OamCandidatesFull> {
+        match self.length {
+            0..=7 => {
+                self.list[self.length as usize] = value;
+                self.length += 1;
+                Ok(())
+            },
+            8.. => { Err(OamCandidatesFull) },
+        }
+    }
+}
+
+impl AsRef<[OamEntry]> for OamCandidates {
+    fn as_ref(&self) -> &[OamEntry] {
+        &self.list
+    }
+}
+
+impl Index<u8> for OamCandidates {
+    type Output = OamEntry;
+
+    fn index(&self, index: u8) -> &Self::Output {
+        &self.list[index as usize]
+    }
+}
+
+impl IndexMut<u8> for OamCandidates {
+    fn index_mut(&mut self, index: u8) -> &mut Self::Output {
+        &mut self.list[index as usize]
+    }
+}

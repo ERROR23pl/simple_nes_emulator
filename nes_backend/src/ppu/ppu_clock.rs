@@ -1,5 +1,5 @@
 use crate::{
-    bit_operations::*, cartridge::Cartridge, ppu::{OamEntry, PPU, RenderingHelpers, ppu_controls::PPUControlRegisters}, rendering::PixelBuffer
+    bit_operations::*, cartridge::Cartridge, ppu::{OamCandidates, OamEntry, PPU, RenderingHelpers, ppu_controls::PPUControlRegisters}, rendering::PixelBuffer
 };
 
 impl PPU {
@@ -277,27 +277,27 @@ impl PPU {
         }    
         
 
-        // ---------- background rendering ----------
+        // ---------- foreground rendering ----------
         match (self.helpers.scanline, self.helpers.cycle) {
             (0.., 257) => {
-                self.sprite_scanline = [OamEntry::invisible(); 8];
-                self.helpers.sprite_count = 0;
+                self.sprite_scanline.reset();
+                // self.helpers.sprite_count = 0;
 
                 let mut sprite_zero = true;
                 self.helpers.sprite_zero_hit_possible = false;
+
                 for sprite in self.oam.get_entries() {
                     let diff = (self.helpers.scanline as i16) - (sprite.y as i16);
-
-                    if diff >= 0 && diff < if self.ppu_controls.control.sprite_size() { 16 } else { 8 } {
-                        if self.helpers.sprite_count < 8 {
-                            if sprite_zero {
-                                self.helpers.sprite_zero_hit_possible = true;
+                    
+                    let set_sprite_height = if self.ppu_controls.control.sprite_size() { 16 } else { 8 };
+                    
+                    if diff >= 0 && diff < set_sprite_height {
+                        match self.sprite_scanline.push(*sprite) {
+                            Ok(_) => if sprite_zero { self.helpers.sprite_zero_hit_possible = true; },
+                            Err(_) => {
+                                self.ppu_controls.status.set_sprite_overflow(true);
+                                break;
                             }
-                            self.sprite_scanline[self.helpers.sprite_count as usize] = *sprite;
-                            self.helpers.sprite_count += 1;
-                        } else {
-                            self.ppu_controls.status.set_sprite_overflow(true);
-                            break;
                         }
                     }
 
@@ -306,48 +306,49 @@ impl PPU {
             },
 
             (0.., 340) => {
-                for i in 0..(self.helpers.sprite_count as usize) {
-                    let mut sprite_pattern_bits_lo: u8 = 0;
-                    let mut sprite_pattern_bits_hi: u8 = 0;
+                // for i in 0..(self.sprite_scanline.length()) {
+                for (i, sprite) in self.sprite_scanline.as_ref().iter().enumerate() {
+                    // let mut sprite_pattern_bits_lo: u8 = 0;
+                    // let mut sprite_pattern_bits_hi: u8 = 0;
                     let sprite_pattern_addr_lo: u16;
                     let sprite_pattern_addr_hi: u16;
 
                     if !self.ppu_controls.control.sprite_size() {
                         // 8 x 8
-                        if !(self.sprite_scanline[i].attribute.nth_flag(7)) {
+                        if !(sprite.attribute.nth_flag(7)) {
                             // sprite not flipped vertically
                             sprite_pattern_addr_lo =
                                 ((self.ppu_controls.control.pattern_sprite() as u16) << 12) |
-                                ((self.sprite_scanline[i].id as u16) << 4) |
-                                (self.helpers.scanline as u16 - self.sprite_scanline[i].y as u16); // ? Can't this be negative?
+                                ((sprite.id as u16) << 4) |
+                                (self.helpers.scanline as u16 - sprite.y as u16); // ? Can't this be negative?
 
 
                         } else {
                             // sprite IS flipped vertically
                             sprite_pattern_addr_lo =
                                 ((self.ppu_controls.control.pattern_sprite() as u16) << 12) |
-                                ((self.sprite_scanline[i].id as u16) << 4) |
-                                (7 - (self.helpers.scanline as u16 - self.sprite_scanline[i].y as u16));
+                                ((sprite.id as u16) << 4) |
+                                (7 - (self.helpers.scanline as u16 - sprite.y as u16));
                         }
                     } else {
-                        if !(self.sprite_scanline[i].attribute.nth_flag(7)) {
+                        if !(sprite.attribute.nth_flag(7)) {
                             // sprite not flipped vertically
-                            if (self.helpers.scanline as u16) - (self.sprite_scanline[i].y as u16)  < 8 {
+                            if (self.helpers.scanline as u16) - (sprite.y as u16)  < 8 {
                                 // reading top half
                                 sprite_pattern_addr_lo = 
-                                    (self.sprite_scanline[i].id.nth_bit::<u16>(0) << 12) |
-                                    ((((self.sprite_scanline[i].id & 0xFE) + 1) as u16) << 4) |
-                                    ((self.helpers.scanline as u16 - self.sprite_scanline[i].y as u16) & 0x07);
+                                    (sprite.id.nth_bit::<u16>(0) << 12) |
+                                    ((((sprite.id & 0xFE) + 1) as u16) << 4) |
+                                    ((self.helpers.scanline as u16 - sprite.y as u16) & 0x07);
                             } else {
                                 // reading bottom top of tile
                                 sprite_pattern_addr_lo = 
-                                    (self.sprite_scanline[i].id.nth_bit::<u16>(0) << 12) |
-                                    ((self.sprite_scanline[i].id as u16) << 4) |
-                                    ((self.helpers.scanline as u16 - self.sprite_scanline[i].y as u16) & 0x07);
+                                    (sprite.id.nth_bit::<u16>(0) << 12) |
+                                    ((sprite.id as u16) << 4) |
+                                    ((self.helpers.scanline as u16 - sprite.y as u16) & 0x07);
                             }
                         } else {
                             // sprite IS flipped vertically
-                            if (self.helpers.scanline as u16) - (self.sprite_scanline[i].y as u16)  < 8 {
+                            if (self.helpers.scanline as u16) - (sprite.y as u16)  < 8 {
 
                             } else {
 
@@ -360,20 +361,16 @@ impl PPU {
 
                     sprite_pattern_addr_hi = sprite_pattern_addr_lo + 8;
 
-                    sprite_pattern_bits_lo = self.read(sprite_pattern_addr_lo, cartridge);
-                    sprite_pattern_bits_hi = self.read(sprite_pattern_addr_hi, cartridge);
+                    let mut sprite_pattern_bits_lo = self.read(sprite_pattern_addr_lo, cartridge);
+                    let mut sprite_pattern_bits_hi = self.read(sprite_pattern_addr_hi, cartridge);
 
-                    if self.sprite_scanline[i].attribute.nth_flag(6) {
+                    if sprite.attribute.nth_flag(6) {
                         sprite_pattern_bits_lo = flip_byte(sprite_pattern_bits_lo);
                         sprite_pattern_bits_hi = flip_byte(sprite_pattern_bits_hi);
                     }
                     
-                    self.helpers.sprite_shifter_lo[i] = sprite_pattern_bits_lo;
-                    self.helpers.sprite_shifter_hi[i] = sprite_pattern_bits_hi;
-
-                    
-
-
+                    self.helpers.sprite_shifter_lo[i as usize] = sprite_pattern_bits_lo;
+                    self.helpers.sprite_shifter_hi[i as usize] = sprite_pattern_bits_hi;
                 }
             }
 
@@ -421,10 +418,10 @@ impl PPU {
             if self.ppu_controls.mask.render_sprites() {
                 self.helpers.sprite_zero_being_rendered = false;
 
-                for i in 0..(self.helpers.sprite_count as usize) {
+                for i in 0..(self.sprite_scanline.length()) {
                     if self.sprite_scanline[i].x == 0 {
-                        let fg_pixel_lo = self.helpers.sprite_shifter_lo[i].nth_bit::<u8>(7);
-                        let fg_pixel_hi = self.helpers.sprite_shifter_hi[i].nth_bit::<u8>(7);
+                        let fg_pixel_lo = self.helpers.sprite_shifter_lo[i as usize].nth_bit::<u8>(7);
+                        let fg_pixel_hi = self.helpers.sprite_shifter_hi[i as usize].nth_bit::<u8>(7);
                         fg_pixel = (fg_pixel_hi << 1) | fg_pixel_lo;
 
                         fg_palette = (self.sprite_scanline[i].attribute & 0x03) + 0x04;
@@ -523,7 +520,7 @@ impl RenderingHelpers {
 
     // All but 1 of the secanlines is visible to the user. The pre-render scanline
     // at -1, is used to configure the "shifters" for the first visible scanline, 0.
-    fn update_shifters(&mut self, ppu_controls: &PPUControlRegisters, sprite_scanline: &mut [OamEntry; 8]) {
+    fn update_shifters(&mut self, ppu_controls: &PPUControlRegisters, sprite_scanline: &mut OamCandidates) {
         if ppu_controls.mask.render_background() {
             // Shifting background tile pattern row
             self.bg_shifter_pattern_lo <<= 1;
@@ -535,12 +532,12 @@ impl RenderingHelpers {
         }
 
         if ppu_controls.mask.render_sprites() && self.cycle >= 1 && self.cycle < 258 {
-            for i in 0..(self.sprite_count as usize) {
+            for i in 0..(sprite_scanline.length()) {
                 if sprite_scanline[i].x > 0 {
                     sprite_scanline[i].x -= 1;
                 } else {
-                    self.sprite_shifter_hi[i] <<= 1;
-                    self.sprite_shifter_lo[i] <<= 1;
+                    self.sprite_shifter_hi[i as usize] <<= 1;
+                    self.sprite_shifter_lo[i as usize] <<= 1;
                 }
             }
         }
