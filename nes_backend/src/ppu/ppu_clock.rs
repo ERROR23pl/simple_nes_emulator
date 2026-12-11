@@ -30,7 +30,7 @@ impl PPU {
             },
 
             (-1..240, 2..258 | 321..338) => {
-                self.helpers.update_shifters(&self.ppu_controls, &mut self.sprite_scanline);
+                self.helpers.update_shifters(&self.ppu_controls, &mut self.scanline_sprites);
                 
                 // In these cycles we are collecting and working with visible data
                 // The "shifters" have been preloaded by the end of the previous
@@ -280,7 +280,7 @@ impl PPU {
         // ---------- foreground rendering ----------
         match (self.helpers.scanline, self.helpers.cycle) {
             (0.., 257) => {
-                self.sprite_scanline.reset();
+                self.scanline_sprites.reset();
                 // self.helpers.sprite_count = 0;
 
                 let mut sprite_zero = true;
@@ -292,7 +292,7 @@ impl PPU {
                     let set_sprite_height = if self.ppu_controls.control.sprite_size() { 16 } else { 8 };
                     
                     if diff >= 0 && diff < set_sprite_height {
-                        match self.sprite_scanline.push(*sprite) {
+                        match self.scanline_sprites.push(*sprite) {
                             Ok(_) => if sprite_zero { self.helpers.sprite_zero_hit_possible = true; },
                             Err(_) => {
                                 self.ppu_controls.status.set_sprite_overflow(true);
@@ -307,7 +307,7 @@ impl PPU {
 
             (0.., 340) => {
                 // for i in 0..(self.sprite_scanline.length()) {
-                for (i, sprite) in self.sprite_scanline.as_ref().iter().enumerate() {
+                for (i, sprite) in self.scanline_sprites.as_ref().iter().enumerate() {
                     // let mut sprite_pattern_bits_lo: u8 = 0;
                     // let mut sprite_pattern_bits_hi: u8 = 0;
                     let sprite_pattern_addr_lo: u16;
@@ -418,14 +418,14 @@ impl PPU {
             if self.ppu_controls.mask.render_sprites() {
                 self.helpers.sprite_zero_being_rendered = false;
 
-                for i in 0..(self.sprite_scanline.length()) {
-                    if self.sprite_scanline[i].x == 0 {
+                for i in 0..(self.scanline_sprites.length()) {
+                    if self.scanline_sprites[i].x == 0 {
                         let fg_pixel_lo = self.helpers.sprite_shifter_lo[i as usize].nth_bit::<u8>(7);
                         let fg_pixel_hi = self.helpers.sprite_shifter_hi[i as usize].nth_bit::<u8>(7);
                         fg_pixel = (fg_pixel_hi << 1) | fg_pixel_lo;
 
-                        fg_palette = (self.sprite_scanline[i].attribute & 0x03) + 0x04;
-                        fg_priority = self.sprite_scanline[i].attribute & 0x20 == 0;
+                        fg_palette = (self.scanline_sprites[i].attribute & 0x03) + 0x04;
+                        fg_priority = self.scanline_sprites[i].attribute & 0x20 == 0;
                         
                         if fg_pixel != 0 {
                             if i == 0 {

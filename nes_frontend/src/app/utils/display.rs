@@ -119,9 +119,11 @@ impl PixelBuffer for BasicPixelBuffer {
     }
 }
 
-// color scheme by Bisqit
+
+
+// color scheme by Bisqwit
 // todo: link the source
-pub const PAL_COLOR: [[u8; 3]; 0x40] = [
+pub const PAL_COLOR: [[u8; 3]; 64] = [
     [0x54, 0x54, 0x54],
     [0x00, 0x1E, 0x74],
     [0x08, 0x10, 0x90],

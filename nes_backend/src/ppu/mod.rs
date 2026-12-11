@@ -2,11 +2,14 @@ mod ppu_controls;
 mod ppu_clock;
 mod oam;
 mod debug;
+mod pallette;
 
 pub use oam::*;
+pub use pallette::*;
 pub use ppu_controls::*;
+use ppu_controls::PPUControlRegisters;
+
 use crate::cartridge::{Cartridge, Mirroring};
-use crate::ppu::ppu_controls::PPUControlRegisters;
 use crate::rendering::{NesColor, PatternTable, PixelBuffer};
 
 use itertools::iproduct;
@@ -14,15 +17,15 @@ use log::error;
 
 pub struct PPU {
     name_table: [[u8; 1024]; 2], // NES stores two 1KB name tables (vram)
-    palette: [u8; 32],
+    palette: PalletteMemory,
     pub ppu_controls: PPUControlRegisters,
     
     // Object Attribute Memory (OAM, used for sprites AKA foreground graphics)
     pub oam: OAM,
     pub oam_address: u8,
-    sprite_scanline: OamCandidates,
+    scanline_sprites: OamCandidates,
 
-    // helper for rendering
+    // helper variables for rendering
     helpers: RenderingHelpers,    
 }
 
@@ -30,18 +33,19 @@ impl Default for PPU {
     fn default() -> Self {
         Self {
             name_table: [[0; 1024]; 2],
-            palette: [0; 32],
+            palette: PalletteMemory::default(),
             ppu_controls: PPUControlRegisters::default(),
 
             oam: OAM::default(),
             oam_address: 0,
-            sprite_scanline: OamCandidates::default(),
+            scanline_sprites: OamCandidates::default(),
 
             helpers: RenderingHelpers::default(),
         }
     }
 }
 
+// * -------------------- bus IO --------------------
 impl PPU {
     pub fn read(&self, address: u16, cartridge: &Cartridge) -> u8 {
         match address {
@@ -76,33 +80,30 @@ impl PPU {
             
             // pallette memory
             0x3F00..0x4000 => {
-                // todo: I don't know if this way of mirroring works lol, I should check; 
-                let masked_address = address & 0x001F;
-                let mirrored_address = if masked_address % 4 == 0 { 0 } else { masked_address };
-                // let mirrored_address = if (address & 0x03) == 0 { 0 } else { address & 0x1F };
-                self.palette[mirrored_address as usize] & (if self.ppu_controls.mask.grayscale() { 0x30 } else { 0x3F })
+                let raw_value = self.palette.read(address);
+                
+                // A special flag in the MASK ppu control register can change the look of colors on the screen.
+                // In an NES every color is represented by 6-bit number, which are often represented as a 16 wide array
+                // with 4 rows. It's arranged in such a way that the first two bits represents the row and the latter 4 bits
+                // represtents the column. The first column of this array (so all colors with the latter 4 bits equal to zero)
+                // are the grayscale colors (grays, white, but curiously missing black).
 
-                // let mirrored_address = match masked_address {
-                //     0x0010 => 0x0004,
-                //     0x0014 => 0x0004,
-                //     0x0018 => 0x0008,
-                //     0x001C => 0x0012,
-                //     _ => masked_address,
-                // };
-                // self.palette[mirrored_address as usize]
+                // If the `grayscale` flag is 0, then nothing happens and PPU draws the color normally
+                // If however, `grayscale` flag is 1, then the color id is logically ANDed with value
+                // 0x30 = 0b11_0000, which, using the array represantation, "shifts" the color id
+                // to the first column of its row, effectively turning screen black and white
 
-                // Jarvis Way
-                // let mut addr = address & 0x001F;
-                // if addr == 0x0010 { addr = 0x0000 };
-                // if addr == 0x0014 { addr = 0x0004 };
-                // if addr == 0x0018 { addr = 0x0008 };
-                // if addr == 0x001C { addr = 0x000C };
-                // self.palette[addr as usize] & (if self.ppu_controls.mask.grayscale() { 0x30 } else { 0x3F })
+                if self.ppu_controls.mask.grayscale() {
+                    raw_value & 0x30
+                } else {
+                    raw_value
+                }
             },
 
             0x4000.. => unreachable!("PPU bus only goes from has address range 0x0000..0x4000"),
         }
     }
+
 
     pub fn write(&mut self, address: u16, data: u8, cartridge: &mut Cartridge) {
         match address {
@@ -130,56 +131,21 @@ impl PPU {
 
             // pallette memory
             0x3F00..0x4000 => {
-                // todo: I don't know if this way of mirroring works lol, I should check; 
-                
-                // My way
-                let masked_address = address & 0x001F;
-                let mirrored_address = if masked_address % 4 == 0 { 0 } else { masked_address };
-                // let mirrored_address = if address & 0x03 == 0 { 0 } else { address & 0x1F };
-                self.palette[mirrored_address as usize] = data; 
-
-                // Jarvis way
-                // let mut addr = address & 0x001F;
-                // if addr == 0x0010 { addr = 0x0000 };
-                // if addr == 0x0014 { addr = 0x0004 };
-                // if addr == 0x0018 { addr = 0x0008 };
-                // if addr == 0x001C { addr = 0x000C };
-                // self.palette[addr as usize] = data;
+                self.palette.write(address, data);
             },
 
             0x4000.. => unreachable!("PPU bus only goes from has address range 0x0000..0x4000"),
         }
     }
 
-    // todo: don't know if it works, should test
     pub fn get_color_value_from_pallet_ram(&self, pallette_id: u8, pixel_id: u8) -> NesColor {
-        let initial_address = (pallette_id as usize * 4) + pixel_id as usize;
+        let pallette_ram_address = (pallette_id * 4) + pixel_id;
 
-        // My way
-        // let mirrored_address = initial_address & 0x001F;
-        // let addr = if pixel_id == 0 { 0 } else { mirrored_address }; 
-
-        // let mirrored_address = if initial_address & 0x03 == 0 { 0 } else { initial_address & 0x1F };
-        // let mirrored_address = match initial_address {
-        //     0x0010 => 0x0004,
-        //     0x0014 => 0x0004,
-        //     0x0018 => 0x0008,
-        //     0x001C => 0x0012,
-        //     _ => initial_address,
-        // };
-        // let mirrored_address = if pixel_id == 0 { 0 } else { initial_address }; 
-        // self.palette[mirrored_address as usize]
-
-        // Jarvis way
-        let mut addr = initial_address & 0x001F;
-        if addr == 0x0010 { addr = 0x0000 };
-        if addr == 0x0014 { addr = 0x0004 };
-        if addr == 0x0018 { addr = 0x0008 };
-        if addr == 0x001C { addr = 0x000C };
-        self.palette[addr as usize] & (if self.ppu_controls.mask.grayscale() { 0x30 } else { 0x3F })
+        self.palette.read(pallette_ram_address as u16) & (if self.ppu_controls.mask.grayscale() { 0x30 } else { 0x3F })
     }
 }
 
+// * -------------------- other functions --------------------
 impl PPU {
     pub fn nmi(&self) -> &bool {
         &self.helpers.nmi
@@ -219,7 +185,6 @@ pub struct RenderingHelpers {
 	bg_shifter_attrib_hi: u16,
 
     // foreground rendering
-    // sprite_count: u8,
     sprite_shifter_lo: [u8; 8],
     sprite_shifter_hi: [u8; 8],
     sprite_zero_hit_possible: bool,
