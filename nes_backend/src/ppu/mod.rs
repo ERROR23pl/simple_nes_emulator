@@ -168,7 +168,7 @@ impl PPU {
 pub struct RenderingHelpers {
     // overall rendering state
     cycle: u16,
-    scanline: i16,
+    scanline: u16,
     pub frame_complete: bool,
     pub nmi: bool,
 

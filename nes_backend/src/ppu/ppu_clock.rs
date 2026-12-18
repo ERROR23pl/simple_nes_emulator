@@ -14,7 +14,7 @@ impl PPU {
     // can be found on `https://www.nesdev.org/w/images/default/4/4f/Ppu.svg`
     pub fn clock<P: PixelBuffer>(&mut self, screen: &mut P, cartridge: &mut Cartridge) {
         const CYCLE_NUMBER: u16 = 341;
-        const SCANLINE_NUMBER: i16 = 261;
+        const SCANLINE_NUMBER: u16 = 262;
 
         // "Odd Frame" cycle skip
         if self.helpers.scanline == 0 && self.helpers.cycle == 0 {
@@ -24,7 +24,7 @@ impl PPU {
         // -------------------- background rendering --------------------
         match (self.helpers.scanline, self.helpers.cycle) {
             // Effectively start of new frame, so clear vertical blank flag
-            (-1, 1) => { 
+            (261, 1) => { 
                 self.ppu_controls.status.set_vertical_blank(false);
                 self.ppu_controls.status.set_sprite_zero_hit(false);
                 self.ppu_controls.status.set_sprite_overflow(false);
@@ -36,10 +36,10 @@ impl PPU {
             // 2..258 are all the cycles that happen on the screen.
             // 321..338 are 16 cycles before the next row starts, so that the PPU gets 
             // pre-loaded with first two tiles and can immedietely start rendering.
-            (-1..240, 2..258 | 321..338) => self.background_loading_cycle(cartridge),
+            (0..240 | 261, 2..258 | 321..338) => self.background_loading_cycle(cartridge),
 
             // At the end of the scanline for some unknown to me reason, NES does two additional reads
-            (-1..240, 338 | 340) => {
+            (0..240 | 261, 338 | 340) => {
                 const NAMETABLES_ADDRESS: u16 = 0x2000;
                 const REMOVE_FINE_X_VALUE: u16 = 0x0FFF;
 
@@ -51,13 +51,13 @@ impl PPU {
                 );
             },
 
-            (-1, 280..305) => {
+            (261, 280..305) => {
                 // Apparently this is the end of vertical blank period so we have to do that.
                 // However, I'm not sure why we have to do this so many times?
                 self.ppu_controls.transfer_address_y();
             },
             
-            (-1..240, _) => { /* nothing happens on the rest of the cycles */ },
+            (0..240 | 261, _) => { /* nothing happens on the rest of the cycles */ },
 
             (240, _) => { /* post-render scanline - curiosly, nothing happen. */ },
 
@@ -75,9 +75,9 @@ impl PPU {
                 }
             },
 
-            (241..261, _) => { /* nothing happens for the rest of the scanlines */ },
+            (241..262, _) => { /* nothing happens for the rest of the scanlines */ },
             
-            (..-1 | SCANLINE_NUMBER.., _) => unreachable!("scanlines are only between >= -1 and max"),
+            (SCANLINE_NUMBER.., _) => unreachable!("scanlines are only between >= -1 and max"),
         }    
         
 
@@ -98,9 +98,13 @@ impl PPU {
         if self.helpers.cycle >= CYCLE_NUMBER {
             self.helpers.cycle = 0;
             self.helpers.scanline += 1;
-            if self.helpers.scanline >= SCANLINE_NUMBER {
-                self.helpers.scanline = -1;
+
+            if self.helpers.scanline == SCANLINE_NUMBER - 1 {
                 self.helpers.frame_complete = true;
+            }
+
+            if self.helpers.scanline == SCANLINE_NUMBER {
+                self.helpers.scanline = 0;
             }
         }
     }
