@@ -42,7 +42,7 @@ pub struct CPU {
 
     // DMA variables
     pub dma_page: u8,
-    pub dma_transfer: bool,
+    pub dma_in_progress: bool,
     
     // helper variables
     fetched: u8,
@@ -72,7 +72,7 @@ impl CPU {
 
             // DMA
             dma_page: 0x00,
-            dma_transfer: false,
+            dma_in_progress: false,
 
             // helper variables
             fetched: 0,
@@ -180,7 +180,7 @@ impl CPU {
             0x2000..0x4000 => { self.cpu_write_to_ppu(address & 0x0007, data) },
             0x4014 => {
                 self.dma_page = data;
-                self.dma_transfer = true;
+                self.dma_in_progress = true;
             }
             0x4016 | 0x4017 => {
                 let which_controler = (address & 0x0001) as usize;

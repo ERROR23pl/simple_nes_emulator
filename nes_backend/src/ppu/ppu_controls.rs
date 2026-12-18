@@ -61,11 +61,27 @@ pub struct PPUControl {
     pub nametable_x: bool,
     pub nametable_y: bool,
     pub increment_mode: bool,
-    pub pattern_sprite: bool,
+    pub sprite_pattern_table: bool, // previously `pattern_sprite`
     pub pattern_background: bool,
-    pub sprite_size: bool,
+    pub sprite_size: SpriteSize,
     pub slave_mode: bool, // unused
     pub enable_nmi: bool,
+}
+
+#[derive(Debug, Specifier, Clone, Copy, PartialEq, Eq)]
+#[bits = 1]
+pub enum SpriteSize {
+    Normal = 0,
+    Large = 1,
+}
+
+impl SpriteSize {
+    pub fn height(self) -> u8 {
+        match self {
+            Self::Normal => 8,
+            Self::Large => 16,
+        }
+    }
 }
 
 #[bitfield]
@@ -97,6 +113,10 @@ impl PPULoopy {
             self.coarse_y() as u16,
             self.coarse_x() as u16
         )
+    }
+
+    pub fn as_u16(self) -> u16 {
+        u16::from(self)
     }
 }
 

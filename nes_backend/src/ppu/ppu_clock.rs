@@ -1,23 +1,27 @@
+mod background_rendering;
+mod foreground_rendering;
+
+use background_rendering::*;
+use foreground_rendering::*;
 use crate::{
-    bit_operations::*, cartridge::Cartridge, ppu::{OamCandidates, OamEntry, PPU, RenderingHelpers, ppu_controls::PPUControlRegisters}, rendering::PixelBuffer
+    bit_operations::*, cartridge::Cartridge, ppu::{OamCandidates, OamCandidatesFull, PPU, RenderingHelpers, ppu_controls::PPUControlRegisters}, rendering::PixelBuffer
 };
 
+use log::warn;
+
 impl PPU {
+    // A convenient diagram of everything happening here and which I used a lot
+    // can be found on `https://www.nesdev.org/w/images/default/4/4f/Ppu.svg`
     pub fn clock<P: PixelBuffer>(&mut self, screen: &mut P, cartridge: &mut Cartridge) {
         const CYCLE_NUMBER: u16 = 341;
         const SCANLINE_NUMBER: i16 = 261;
 
-        // As we progress through scanlines and cycles, the PPU is effectively
-        // a state machine going through the motions of fetching background 
-        // information and sprite information, compositing them into a pixel
-        // to be output.
-        
         // "Odd Frame" cycle skip
         if self.helpers.scanline == 0 && self.helpers.cycle == 0 {
             self.helpers.cycle = 1;
         }
         
-        // ---------- background rendering ----------
+        // -------------------- background rendering --------------------
         match (self.helpers.scanline, self.helpers.cycle) {
             // Effectively start of new frame, so clear vertical blank flag
             (-1, 1) => { 
@@ -29,451 +33,64 @@ impl PPU {
                 self.helpers.sprite_shifter_hi = [0; 8];
             },
 
-            (-1..240, 2..258 | 321..338) => {
-                self.helpers.update_shifters(&self.ppu_controls, &mut self.scanline_sprites);
-                
-                // In these cycles we are collecting and working with visible data
-                // The "shifters" have been preloaded by the end of the previous
-                // scanline with the data for the start of this scanline. Once we
-                // leave the visible region, we go dormant until the shifters are
-                // preloaded for the next scanline.
+            // 2..258 are all the cycles that happen on the screen.
+            // 321..338 are 16 cycles before the next row starts, so that the PPU gets 
+            // pre-loaded with first two tiles and can immedietely start rendering.
+            (-1..240, 2..258 | 321..338) => self.background_loading_cycle(cartridge),
 
-                // Fortunately, for background rendering, we go through a fairly
-                // repeatable sequence of events, every 2 clock cycles.
-                const NAMETABLE_MEMORY_OFFSET: u16 = 0x2000;
-                match (self.helpers.cycle - 1) % 8 {
-                    0 => {
-                        // Load the current background tile pattern and attributes into the "shifter"
-                        self.helpers.load_background_shifters();
-
-                        // Fetch the next background tile ID
-                        // "(vram_addr.reg & 0x0FFF)" : Mask to 12 bits that are relevant
-                        // "| 0x2000"                 : Offset into nametable space on PPU address bus
-                        self.helpers.bg_next_tile_id = self.read(
-                            0x2000 + (u16::from(self.ppu_controls.vram_address) & 0x0FFF),
-                            cartridge
-                        );
-
-                        // Explanation:
-                        // The bottom 12 bits of the loopy register provide an index into
-                        // the 4 nametables, regardless of nametable mirroring configuration.
-                        // nametable_y(1) nametable_x(1) coarse_y(5) coarse_x(5)
-                        //
-                        // Consider a single nametable is a 32x32 array, and we have four of them
-                        //   0                1
-                        // 0 +----------------+----------------+
-                        //   |                |                |
-                        //   |                |                |
-                        //   |    (32x32)     |    (32x32)     |
-                        //   |                |                |
-                        //   |                |                |
-                        // 1 +----------------+----------------+
-                        //   |                |                |
-                        //   |                |                |
-                        //   |    (32x32)     |    (32x32)     |
-                        //   |                |                |
-                        //   |                |                |
-                        //   +----------------+----------------+
-                        //
-                        // This means there are 4096 potential locations in this array, which 
-                        // just so happens to be 2^12
-                    },
-
-                    2 => {
-                        // Fetch the next background tile attribute. OK, so this one is a bit
-                        // more involved :P
-
-                        // Recall that each nametable has two rows of cells that are not tile 
-                        // information, instead they represent the attribute information that
-                        // indicates which palettes are applied to which area on the screen.
-                        // Importantly (and frustratingly) there is not a 1 to 1 correspondance
-                        // between background tile and palette. Two rows of tile data holds
-                        // 64 attributes. Therfore we can assume that the attributes affect
-                        // 8x8 zones on the screen for that nametable. Given a working resolution
-                        // of 256x240, we can further assume that each zone is 32x32 pixels
-                        // in screen space, or 4x4 tiles. Four system palettes are allocated
-                        // to background rendering, so a palette can be specified using just
-                        // 2 bits. The attribute byte therefore can specify 4 distinct palettes.
-                        // Therefore we can even further assume that a single palette is
-                        // applied to a 2x2 tile combination of the 4x4 tile zone. The very fact
-                        // that background tiles "share" a palette locally is the reason why
-                        // in some games you see distortion in the colours at screen edges.
-
-                        // As before when choosing the tile ID, we can use the bottom 12 bits of
-                        // the loopy register, but we need to make the implementation "coarser"
-                        // because instead of a specific tile, we want the attribute byte for a 
-                        // group of 4x4 tiles, or in other words, we divide our 32x32 address
-                        // by 4 to give us an equivalent 8x8 address, and we offset this address
-                        // into the attribute section of the target nametable.
-
-                        // Reconstruct the 12 bit loopy address into an offset into the
-                        // attribute memory
-
-                        // "(vram_addr.coarse_x >> 2)"        : integer divide coarse x by 4, 
-                        //                                      from 5 bits to 3 bits
-                        // "((vram_addr.coarse_y >> 2) << 3)" : integer divide coarse y by 4, 
-                        //                                      from 5 bits to 3 bits,
-                        //                                      shift to make room for coarse x
-                        const ATTRIBUTE_MEMORY_OFFSET: u16 = 32 * 30;
-                        let (_, nametable_y, nametable_x, coarse_y, coarse_x) = &self.ppu_controls.vram_address.dissolve_u16();
-                        
-                        self.helpers.bg_next_tile_attrib = self.read(
-                            NAMETABLE_MEMORY_OFFSET +
-                            ATTRIBUTE_MEMORY_OFFSET + (
-                                (nametable_y << 11) | (nametable_x << 10) | ((coarse_y >> 2) << 3) | (coarse_x >> 2)
-                            ),
-                            cartridge
-                        );
-
-                        // Result so far: YX00 00yy yxxx
-
-                        // All attribute memory begins at 0x03C0 within a nametable, so OR with
-                        // result to select target nametable, and attribute byte offset. Finally
-                        // OR with 0x2000 to offset into nametable address space on PPU bus.
-
-                        // Right we've read the correct attribute byte for a specified address,
-                        // but the byte itself is broken down further into the 2x2 tile groups
-                        // in the 4x4 attribute zone.
-
-                        // The attribute byte is assembled thus: BR(76) BL(54) TR(32) TL(10)
-                        //
-                        // +----+----+			    +----+----+
-                        // | TL | TR |			    | ID | ID |
-                        // +----+----+ where TL =   +----+----+
-                        // | BL | BR |			    | ID | ID |
-                        // +----+----+			    +----+----+
-                        //
-                        // Since we know we can access a tile directly from the 12 bit address, we
-                        // can analyse the bottom bits of the coarse coordinates to provide us with
-                        // the correct offset into the 8-bit word, to yield the 2 bits we are
-                        // actually interested in which specifies the palette for the 2x2 group of
-                        // tiles. We know if "coarse y % 4" < 2 we are in the top half else bottom half.
-                        // Likewise if "coarse x % 4" < 2 we are in the left half else right half.
-                        let top = coarse_y % 4 < 2;
-                        let left = coarse_x % 4 < 2;
-
-                        self.helpers.bg_next_tile_attrib >>= match (top, left) {
-                            // TL, top-left
-                            (true, true) => 0,
-                            // TR, top-right
-                            (true, false) => 2,
-                            // BL, bottom-left
-                            (false, true) => 4,
-                            // BR, bottom-right
-                            (false, false) => 6,
-                        };
-
-                        // only interested in last 2 bits                        
-                        self.helpers.bg_next_tile_attrib &= 0x03;
-                        
-                        // Ultimately we want the bottom two bits of our attribute word to be the
-                        // palette selected. So shift as required...
-                        // if (coarse_y & 0x02) != 0 { self.bg_next_tile_attrib >>= 4 };
-                        // if (coarse_x & 0x02) != 0 { self.bg_next_tile_attrib >>= 2 };
-                        // self.bg_next_tile_attrib &= 0x03;
-                    },
-
-                    4 => {
-                        // Fetch the next background tile LSB bit plane from the pattern memory
-                        // The Tile ID has been read from the nametable. We will use this id to 
-                        // index into the pattern memory to find the correct sprite (assuming
-                        // the sprites lie on 8x8 pixel boundaries in that memory, which they do
-                        // even though 8x16 sprites exist, as background tiles are always 8x8).
-                        //
-                        // Since the sprites are effectively 1 bit deep, but 8 pixels wide, we 
-                        // can represent a whole sprite row as a single byte, so offsetting
-                        // into the pattern memory is easy. In total there is 8KB so we need a 
-                        // 13 bit address.
-
-                        // "(control.pattern_background << 12)"  : the pattern memory selector 
-                        //                                         from control register, either 0K
-                        //                                         or 4K offset
-                        // "((uint16_t)bg_next_tile_id << 4)"    : the tile id multiplied by 16, as
-                        //                                         2 lots of 8 rows of 8 bit pixels
-                        // "(vram_addr.fine_y)"                  : Offset into which row based on
-                        //                                         vertical scroll offset
-                        // "+ 0"                                 : Mental clarity for plane offset
-                        // Note: No PPU address bus offset required as it starts at 0x0000
-                        self.helpers.bg_next_tile_lsb = self.read(
-                            ((self.ppu_controls.control.pattern_background() as u16) << 12) +
-                            ((self.helpers.bg_next_tile_id as u16) << 4) +
-                            (self.ppu_controls.vram_address.fine_y() as u16),
-                            cartridge
-                        );
-                    },
-                    
-                    6 => {
-                        // Fetch the next background tile MSB bit plane from the pattern memory
-                        // This is the same as above, but has a +8 offset to select the next bit plane
-                        self.helpers.bg_next_tile_msb = self.read(
-                            ((self.ppu_controls.control.pattern_background() as u16) << 12) +
-                            ((self.helpers.bg_next_tile_id as u16) << 4) +
-                            (self.ppu_controls.vram_address.fine_y() as u16) + 8,
-                            cartridge
-                        );
-                    },
-
-                    7 => {
-                        // Increment the background tile "pointer" to the next tile horizontally
-                        // in the nametable memory. Note this may cross nametable boundaries which
-                        // is a little complex, but essential to implement scrolling
-                        self.ppu_controls.increment_scroll_x();
-                    },
-
-                    1 | 3 | 5 => { /* on these frames we do nothing */ },
-
-                    8.. => unreachable!("Any number modulo 8 can't be bigger than 8"),
-                }
-
-                if self.helpers.cycle == 256 {
-                    self.ppu_controls.increment_scroll_y();
-                }
-
-                if self.helpers.cycle == 257 {
-                    self.helpers.load_background_shifters();
-                    self.ppu_controls.transfer_address_x();
-                }
-            },
-
-            // Superfluous reads of tile id at end of scanline
+            // At the end of the scanline for some unknown to me reason, NES does two additional reads
             (-1..240, 338 | 340) => {
-                self.helpers.bg_next_tile_id = self.read(0x2000 | (u16::from(self.ppu_controls.vram_address) & 0x0FFF), cartridge);
+                const NAMETABLES_ADDRESS: u16 = 0x2000;
+                const REMOVE_FINE_X_VALUE: u16 = 0x0FFF;
+
+                let address = self.ppu_controls.vram_address.as_u16() & REMOVE_FINE_X_VALUE;
+
+                self.helpers.bg_next_tile_id = self.read(
+                    NAMETABLES_ADDRESS + address,
+                    cartridge
+                );
             },
 
             (-1, 280..305) => {
-                // End of vertical blank period so reset the Y address ready for rendering
+                // Apparently this is the end of vertical blank period so we have to do that.
+                // However, I'm not sure why we have to do this so many times?
                 self.ppu_controls.transfer_address_y();
             },
             
-            (-1..240, _) => {
-                // nothing happens on the rest of the cycles
-            },
+            (-1..240, _) => { /* nothing happens on the rest of the cycles */ },
 
-            (240, _) => {
-                // Post Render Scanline - Do Nothing!
-            },
+            (240, _) => { /* post-render scanline - curiosly, nothing happen. */ },
 
             (241, 1) => {
-                // Effectively end of frame, so set vertical blank flag
+                // Vertical blank bit tells the CPU when the PPU stops rendering.
+                // We do that right after the post-render scanline.
+                // ? I do wonder, why we don't do it on the scanline 240.
                 self.ppu_controls.status.set_vertical_blank(true);
 
-                // If the control register tells us to emit a NMI when
-                // entering vertical blanking period, do it! The CPU
-                // will be informed that rendering is complete so it can
-                // perform operations with the PPU knowing it wont
-                // produce visible artefacts
+                // The CPU may want the PPU to emmit a non-maskable interupt when it's done rendering.
+                // It does so, like all communication between the two, by setting a flag,
+                // this time, in the control register.
                 if self.ppu_controls.control.enable_nmi() {
                     self.helpers.nmi = true;
                 }
             },
 
-            (241..261, _) => {
-                // nothing happens for the rest of the scanlines
-            },
+            (241..261, _) => { /* nothing happens for the rest of the scanlines */ },
             
             (..-1 | SCANLINE_NUMBER.., _) => unreachable!("scanlines are only between >= -1 and max"),
-
-            (_, CYCLE_NUMBER..) => unreachable!("cycles are only between >= 0 and max"),
         }    
         
 
-        // ---------- foreground rendering ----------
+        // -------------------- foreground rendering --------------------
         match (self.helpers.scanline, self.helpers.cycle) {
-            (0.., 257) => {
-                self.scanline_sprites.reset();
-                // self.helpers.sprite_count = 0;
+            (0.., 257) => self.establish_possible_sprites(),
 
-                let mut sprite_zero = true;
-                self.helpers.sprite_zero_hit_possible = false;
-
-                for sprite in self.oam.get_entries() {
-                    let diff = (self.helpers.scanline as i16) - (sprite.y as i16);
-                    
-                    let set_sprite_height = if self.ppu_controls.control.sprite_size() { 16 } else { 8 };
-                    
-                    if diff >= 0 && diff < set_sprite_height {
-                        match self.scanline_sprites.push(*sprite) {
-                            Ok(_) => if sprite_zero { self.helpers.sprite_zero_hit_possible = true; },
-                            Err(_) => {
-                                self.ppu_controls.status.set_sprite_overflow(true);
-                                break;
-                            }
-                        }
-                    }
-
-                    sprite_zero = false;
-                }
-            },
-
-            (0.., 340) => {
-                // for i in 0..(self.sprite_scanline.length()) {
-                for (i, sprite) in self.scanline_sprites.as_ref().iter().enumerate() {
-                    // let mut sprite_pattern_bits_lo: u8 = 0;
-                    // let mut sprite_pattern_bits_hi: u8 = 0;
-                    let sprite_pattern_addr_lo: u16;
-                    let sprite_pattern_addr_hi: u16;
-
-                    if !self.ppu_controls.control.sprite_size() {
-                        // 8 x 8
-                        if !(sprite.attribute.nth_flag(7)) {
-                            // sprite not flipped vertically
-                            sprite_pattern_addr_lo =
-                                ((self.ppu_controls.control.pattern_sprite() as u16) << 12) |
-                                ((sprite.id as u16) << 4) |
-                                (self.helpers.scanline as u16 - sprite.y as u16); // ? Can't this be negative?
-
-
-                        } else {
-                            // sprite IS flipped vertically
-                            sprite_pattern_addr_lo =
-                                ((self.ppu_controls.control.pattern_sprite() as u16) << 12) |
-                                ((sprite.id as u16) << 4) |
-                                (7 - (self.helpers.scanline as u16 - sprite.y as u16));
-                        }
-                    } else {
-                        if !(sprite.attribute.nth_flag(7)) {
-                            // sprite not flipped vertically
-                            if (self.helpers.scanline as u16) - (sprite.y as u16)  < 8 {
-                                // reading top half
-                                sprite_pattern_addr_lo = 
-                                    (sprite.id.nth_bit::<u16>(0) << 12) |
-                                    ((((sprite.id & 0xFE) + 1) as u16) << 4) |
-                                    ((self.helpers.scanline as u16 - sprite.y as u16) & 0x07);
-                            } else {
-                                // reading bottom top of tile
-                                sprite_pattern_addr_lo = 
-                                    (sprite.id.nth_bit::<u16>(0) << 12) |
-                                    ((sprite.id as u16) << 4) |
-                                    ((self.helpers.scanline as u16 - sprite.y as u16) & 0x07);
-                            }
-                        } else {
-                            // sprite IS flipped vertically
-                            if (self.helpers.scanline as u16) - (sprite.y as u16)  < 8 {
-
-                            } else {
-
-                            }
-
-                            // todo: remove this
-                            sprite_pattern_addr_lo = 0;
-                        }
-                    }
-
-                    sprite_pattern_addr_hi = sprite_pattern_addr_lo + 8;
-
-                    let mut sprite_pattern_bits_lo = self.read(sprite_pattern_addr_lo, cartridge);
-                    let mut sprite_pattern_bits_hi = self.read(sprite_pattern_addr_hi, cartridge);
-
-                    if sprite.attribute.nth_flag(6) {
-                        sprite_pattern_bits_lo = flip_byte(sprite_pattern_bits_lo);
-                        sprite_pattern_bits_hi = flip_byte(sprite_pattern_bits_hi);
-                    }
-                    
-                    self.helpers.sprite_shifter_lo[i as usize] = sprite_pattern_bits_lo;
-                    self.helpers.sprite_shifter_hi[i as usize] = sprite_pattern_bits_hi;
-                }
-            }
+            (0.., 340) => self.foreground_pixel(cartridge),
 
             _ => { /* nothing else happens for foreground */ }
         }
 
-        // We only render backgrounds if the PPU is enabled to do so. Note if 
-        // background rendering is disabled, the pixel and palette combine
-        // to form 0x00. This will fall through the colour tables to yield
-        // the current background colour in effect
-        if matches!(self.helpers.cycle, 1..=256) && matches!(self.helpers.scanline, 0..240) {
-            let mut bg_pixel: u8 = 0x00;
-            let mut bg_palette: u8 = 0x00;
-
-            if self.ppu_controls.mask.render_background() {
-                // Composition - We now have backgrounjd pixel information for this cycle
-                // At this point we are only interested in background
-                
-                // Handle Pixel Selection by selecting the relevant bit
-                // depending upon fine x scolling. This has the effect of
-                // offsetting ALL background rendering by a set number
-                // of pixels, permitting smooth scrolling
-                let bit_mux: u16 = 0x8000 >> self.ppu_controls.fine_x;
-    
-                // Select Plane pixels by extracting from the shifter 
-                // at the required location. 
-                let p0_pixel: u8 = ((self.helpers.bg_shifter_pattern_lo & bit_mux) > 0) as u8;
-                let p1_pixel: u8 = ((self.helpers.bg_shifter_pattern_hi & bit_mux) > 0) as u8;
-    
-                // Combine to form pixel index
-                bg_pixel = (p1_pixel << 1) | p0_pixel;
-    
-                // Get palette
-                let bg_pal0: u8 = ((self.helpers.bg_shifter_attrib_lo & bit_mux) > 0) as u8;
-                let bg_pal1: u8 = ((self.helpers.bg_shifter_attrib_hi & bit_mux) > 0) as u8;
-                bg_palette = (bg_pal1 << 1) | bg_pal0;
-
-                // self.get_color_value_from_pallet_ram(bg_palette, bg_pixel)
-            }
-
-            let mut fg_pixel: u8 = 0x00;
-            let mut fg_palette: u8 = 0x00;
-            let mut fg_priority: bool = true;
-
-            if self.ppu_controls.mask.render_sprites() {
-                self.helpers.sprite_zero_being_rendered = false;
-
-                for i in 0..(self.scanline_sprites.length()) {
-                    if self.scanline_sprites[i].x == 0 {
-                        let fg_pixel_lo = self.helpers.sprite_shifter_lo[i as usize].nth_bit::<u8>(7);
-                        let fg_pixel_hi = self.helpers.sprite_shifter_hi[i as usize].nth_bit::<u8>(7);
-                        fg_pixel = (fg_pixel_hi << 1) | fg_pixel_lo;
-
-                        fg_palette = (self.scanline_sprites[i].attribute & 0x03) + 0x04;
-                        fg_priority = self.scanline_sprites[i].attribute & 0x20 == 0;
-                        
-                        if fg_pixel != 0 {
-                            if i == 0 {
-                                self.helpers.sprite_zero_being_rendered = true;
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-
-            let (pixel, palette): (u8, u8) = match (bg_pixel, fg_pixel) {
-                (0, 0) => (0, 0),
-                (0, _) => (fg_pixel, fg_palette),
-                (_, 0) => (bg_pixel, bg_palette),
-                (_, _) => {
-                    let mask = self.ppu_controls.mask;
-
-                    if self.helpers.sprite_zero_hit_possible &&
-                        self.helpers.sprite_zero_being_rendered &&
-                        mask.render_background() &&
-                        mask.render_sprites()
-                    {
-                        if !(mask.render_background_left() || mask.render_sprites_left()) {
-                            if matches!(self.helpers.cycle, 9..258) {
-                                self.ppu_controls.status.set_sprite_zero_hit(true);
-                            }
-                        } else {
-                            if matches!(self.helpers.cycle, 1..258) {
-                                self.ppu_controls.status.set_sprite_zero_hit(true);
-                            }
-                        }
-                    }
-                    if fg_priority {
-                        (fg_pixel, fg_palette)
-                    } else {
-                        (bg_pixel, bg_palette)
-                    }
-                }
-            };
-
-
-            let color = self.get_color_value_from_pallet_ram(palette, pixel);
-            
-            // Now we have a final pixel colour, and a palette for this cycle
-            // of the current scanline. Let's at long last, draw that ^&%*er :P
-            screen.set_pixel((self.helpers.cycle - 1) as usize, self.helpers.scanline as usize, color);
-        }    
+        self.render_pixel(screen);
 
         // Advance renderer - it never stops, it's relentless
         self.helpers.cycle += 1;
@@ -487,54 +104,162 @@ impl PPU {
             }
         }
     }
-   
+
+    fn render_pixel<P: PixelBuffer>(&mut self, screen: &mut P) {
+        // We only set the pixels when we're in visible cycles and scanlines.
+        if !matches!(self.helpers.cycle, 1..=256) || !matches!(self.helpers.scanline, 0..240) { return; }
+
+        // A flag in PPUMASK register can be flipped to disable rendering background.
+        // If that's the case wer return 0th color of 0th pallette which is transparency.
+        let (bg_color, bg_palette) = if self.ppu_controls.mask.render_background() {
+            // Here is the first time we're actually using `fine_x`.
+            // Normally, we would take the last (most significant) bit of the bit plane shifters (bit #15).
+            // However, to allow the background to scroll smoothly, we subtract the `fine_x`
+            // to instead read a bit to the left, effectively implementing scrolling with pixel precision.
+            let fine_x_bit_offset = 15 - self.ppu_controls.fine_x;
+
+            let pixel_b0: u8 = self.helpers.bg_shifter_pattern_lo.nth_bit(fine_x_bit_offset);
+            let pixel_b1: u8 = self.helpers.bg_shifter_pattern_hi.nth_bit(fine_x_bit_offset);
+
+            let bg_color = (pixel_b1 << 1) | pixel_b0;
+
+            let bg_pal0: u8 = self.helpers.bg_shifter_attrib_lo.nth_bit(fine_x_bit_offset);
+            let bg_pal1: u8 = self.helpers.bg_shifter_attrib_hi.nth_bit(fine_x_bit_offset);
+            
+            let bg_palette = (bg_pal1 << 1) | bg_pal0;
+
+            (bg_color, bg_palette)
+        } else {
+            (0x00, 0x00)
+        };
+
+        // Now we have to find the same values for the sprites.
+        let mut fg_color: u8 = 0x00;
+        let mut fg_palette: u8 = 0x00;
+
+        // Additionally, we have to figure out, whether the sprite wants to render on top or below background.
+        let mut fg_priority: bool = true;
+
+        let mut sprite_zero_being_rendered = false;
+
+        if self.ppu_controls.mask.render_sprites() {
+            // sprite_zero_being_rendered = false;
+            
+            for (i, sprite) in self.scanline_sprites_queue.as_ref().iter().enumerate() {
+                // since `sprite.x` is updated every cycle, we know we started to render the sprite
+                // as soon as it's equal to zero. If it's not, we're skipping it.
+                if sprite.x != 0 { continue; }
+                
+                let fg_pixel_lo: u8 = self.helpers.sprite_shifter_lo[i as usize].nth_bit(7);
+                let fg_pixel_hi: u8 = self.helpers.sprite_shifter_hi[i as usize].nth_bit(7);
+                
+                fg_color = (fg_pixel_hi << 1) | fg_pixel_lo;
+
+                // We're interested in the first sprite that's actually visible.
+                // If it's not, we're continuing the search.
+                if fg_color == 0b00 { continue; };
+
+                // There are 8 palletes - first 4 are for backgrounds and last 4 are for sprites.
+                // This is why we add `0x04` to the pallete id which is only 2 bits.
+                fg_palette = sprite.attribute.pallette() + 0x04;
+                
+                fg_priority = !sprite.attribute.behind_background();
+
+                // When loading sprites into the `scanline_sprites_queue` we start by checking the sprite 0
+                // IF we loaded it, it will be at position 0. The following boolean tells us if the sprite 0
+                // is being renderend ASSUMING the first one is the sprite 0. We will check later
+                // whether the assumption is true.
+                sprite_zero_being_rendered = i == 0;
+
+                // Once we find the first sprite that's visible, we stop searching.
+                // This is what gives sprites earlier in OAM memory the priority over sprites later in OAM memory.
+                break;
+            }
+        } 
+
+        let (pixel, palette): (u8, u8) = match (bg_color, fg_color) {
+            (0, 0) => (0, 0),
+            (0, _) => (fg_color, fg_palette),
+            (_, 0) => (bg_color, bg_palette),
+            (_, _) => {
+                let mask = self.ppu_controls.mask;
+
+
+                // The following is a sprite zero hit logic following instructions from
+                // https://www.nesdev.org/wiki/PPU_OAM#Sprite_0_hits
+                if self.scanline_sprites_queue.sprite_zero_possible && sprite_zero_being_rendered {
+                    self.ppu_controls.status.set_sprite_zero_hit(true);
+                }
+                
+                // Unless:
+                // "At x=0 to x=7 if the left-side clipping window is enabled (if bit 2 or bit 1 of PPUMASK is 0)."
+                if self.helpers.cycle <= 8 && (!mask.render_background_left() || !mask.render_sprites_left()) {
+                    self.ppu_controls.status.set_sprite_zero_hit(false);
+                }
+                
+                // "At x=255, for an obscure reason related to the pixel pipeline."
+                if self.helpers.cycle == 256 {
+                    self.ppu_controls.status.set_sprite_zero_hit(false);
+                }
+
+                // Finally, render the proper pixel based on priority of the sprite.
+                if fg_priority {
+                    (fg_color, fg_palette)
+                } else {
+                    (bg_color, bg_palette)
+                }
+            }
+        };
+
+        // function combines the palette and color index to get the final color **value**
+        let color = self.get_color_value_from_pallet_ram(palette, pixel);
+        
+        // And finally, the color (which itself is an index to a NES 64-wide pallette of RGB values)
+        // is pushed to the pixel buffer.
+        screen.set_pixel((self.helpers.cycle - 1) as usize, self.helpers.scanline as usize, color);
+    }
+
+    
 }
 
 impl RenderingHelpers {
-    // Prime the "in-effect" background tile shifters ready for outputting next
-    // 8 pixels in scanline. 
     fn load_background_shifters(&mut self) {	
-        // Each PPU update we calculate one pixel. These shifters shift 1 bit along
-        // feeding the pixel compositor with the binary information it needs. Its
-        // 16 bits wide, because the top 8 bits are the current 8 pixels being drawn
-        // and the bottom 8 bits are the next 8 pixels to be drawn. Naturally this means
-        // the required bit is always the MSB of the shifter. However, "fine x" scrolling
-        // plays a part in this too, whcih is seen later, so in fact we can choose
-        // any one of the top 8 bits.
+        // These 16-bit shifters are source for PPU to draw the pixels.
+        // It takes the bits from right side (most significant bits) and
+        // everytime it does so, it shifts them right.
+        // Ignoring scrolling, it would take the last (15th) bit, however
+        // `fine_x` can shift that to take any bit from 15th to 8th one.
+        // This visually looks like background elements being shifted to left.
+
+        // The shifters are 16 bits wide, so that it's possible to load new values into the lower bits.
         self.bg_shifter_pattern_lo = (self.bg_shifter_pattern_lo & 0xFF00) | self.bg_next_tile_lsb as u16;
         self.bg_shifter_pattern_hi = (self.bg_shifter_pattern_hi & 0xFF00) | self.bg_next_tile_msb as u16;
 
-        // Attribute bits do not change per pixel, rather they change every 8 pixels
-        // but are synchronised with the pattern shifters for convenience, so here
-        // we take the bottom 2 bits of the attribute word which represent which 
-        // palette is being used for the current 8 pixels and the next 8 pixels, and 
-        // "inflate" them to 8 bit words.
+        // Even though the attribute bits are the same for all 8 pixels of the tile, it's easier to
+        // keep them in shifters too becuase it's then just a matter of reading the same bit
+        // from all four shifters. We inflate bits to full bytes by a simple 0 => 0x00 and 1 => 0xFF mapping.
         self.bg_shifter_attrib_lo  = (self.bg_shifter_attrib_lo & 0xFF00) | (if self.bg_next_tile_attrib.nth_bit::<u8>(0) == 1 { 0xFF } else { 0x00 });
         self.bg_shifter_attrib_hi  = (self.bg_shifter_attrib_hi & 0xFF00) | (if self.bg_next_tile_attrib.nth_bit::<u8>(1) == 1 { 0xFF } else { 0x00 });
     }
 
-    // Every cycle the shifters storing pattern and attribute information shift
-    // their contents by 1 bit. This is because every cycle, the output progresses
-    // by 1 pixel. This means relatively, the state of the shifter is in sync
-    // with the pixels being drawn for that 8 pixel section of the scanline.
-
-    // All but 1 of the secanlines is visible to the user. The pre-render scanline
-    // at -1, is used to configure the "shifters" for the first visible scanline, 0.
-    fn update_shifters(&mut self, ppu_controls: &PPUControlRegisters, sprite_scanline: &mut OamCandidates) {
+    // function is called every time we raed from the shifters.
+    fn update_shifters(&mut self, ppu_controls: &PPUControlRegisters, scanline_sprite_queue: &mut OamCandidates) {
         if ppu_controls.mask.render_background() {
-            // Shifting background tile pattern row
             self.bg_shifter_pattern_lo <<= 1;
             self.bg_shifter_pattern_hi <<= 1;
 
-            // Shifting palette attributes by 1
             self.bg_shifter_attrib_lo <<= 1;
             self.bg_shifter_attrib_hi <<= 1;
         }
 
-        if ppu_controls.mask.render_sprites() && self.cycle >= 1 && self.cycle < 258 {
-            for i in 0..(sprite_scanline.length()) {
-                if sprite_scanline[i].x > 0 {
-                    sprite_scanline[i].x -= 1;
+        if ppu_controls.mask.render_sprites() && matches!(self.cycle, 1..258) {
+            for (i, sprite) in scanline_sprite_queue.as_mut().into_iter().enumerate() {
+                // The way we deal with sprites in sprites queue is that there are only copies of actual sprite data there.
+                // This means we can modify their data without any losses. To simplify calculations, every pixel
+                // we decrement `sprites.x`. When it reaches 0, it means it's time to start rendering it, and so
+                // we start to shit its registers.
+                if sprite.x > 0 {
+                    sprite.x -= 1;
                 } else {
                     self.sprite_shifter_hi[i as usize] <<= 1;
                     self.sprite_shifter_lo[i as usize] <<= 1;
@@ -545,100 +270,95 @@ impl RenderingHelpers {
 }
 
 impl PPUControlRegisters {
-    // Increment the background tile "pointer" one tile/column horizontally
     fn increment_scroll_x(&mut self) {
-        // Note: pixel perfect scrolling horizontally is handled by the 
-        // data shifters. Here we are operating in the spatial domain of 
-        // tiles, 8x8 pixel blocks.
-        
-        // Ony if rendering is enabled
-        if !(self.mask.render_background() || self.mask.render_sprites()) {
+        if !self.mask.render_background() && !self.mask.render_sprites() {
             return;
         }
         
         // A single name table is 32x30 tiles. As we increment horizontally
         // we may cross into a neighbouring nametable, or wrap around to
         // a neighbouring nametable
-        if self.vram_address.coarse_x() == 31 {
-            // Leaving nametable so wrap address round
-            self.vram_address.set_coarse_x(0);
-            // Flip target nametable bit
-            self.vram_address.set_nametable_x(!self.vram_address.nametable_x());
-        } else {
-            // Staying in current nametable, so just increment
-            self.vram_address.set_coarse_x(self.vram_address.coarse_x() + 1);
+        match self.vram_address.coarse_x() {
+            0..31 => {
+                self.vram_address.set_coarse_x(self.vram_address.coarse_x() + 1);
+            },
+
+            31 => {
+                // `coarse_x` is a 5-bit value, so we wrap around to 0.
+                self.vram_address.set_coarse_x(0);
+
+                // and "carry" the value by flipping the bit of nametable X.
+                self.vram_address.set_nametable_x(!self.vram_address.nametable_x());
+            },
+
+            32.. => unreachable!("`coarse_x` is a 5-bit value, so it can't go that high."),
         }
     }
 
-    // Increment the background tile "pointer" one scanline vertically
     pub fn increment_scroll_y(&mut self) {
-        // Incrementing vertically is more complicated. The visible nametable
-        // is 32x30 tiles, but in memory there is enough room for 32x32 tiles.
-        // The bottom two rows of tiles are in fact not tiles at all, they
-        // contain the "attribute" information for the entire table. This is
-        // information that describes which palettes are used for different 
-        // regions of the nametable.
-        
-        // In addition, the NES doesnt scroll vertically in chunks of 8 pixels
-        // i.e. the height of a tile, it can perform fine scrolling by using
-        // the fine_y component of the register. This means an increment in Y
-        // first adjusts the fine offset, but may need to adjust the whole
-        // row offset, since fine_y is a value 0 to 7, and a row is 8 pixels high
+        if !self.mask.render_background() && !self.mask.render_sprites() { return; }
 
-        // Ony if rendering is enabled
-        if self.mask.render_background() || self.mask.render_sprites() {
-            // If possible, just increment the fine y offset
-            if self.vram_address.fine_y() < 7 {
-                self.vram_address.set_fine_y(self.vram_address.fine_y() + 1);
-                return;
-            }
+        // If possible, just increment the fine y offset
+        if self.vram_address.fine_y() < 7 {
+            self.vram_address.set_fine_y(self.vram_address.fine_y() + 1);
 
-            // If we have gone beyond the height of a row, we need to
-            // increment the row, potentially wrapping into neighbouring
-            // vertical nametables. Dont forget however, the bottom two rows
-            // do not contain tile information. The coarse y offset is used
-            // to identify which row of the nametable we want, and the fine
-            // y offset is the specific "scanline"
+            // if we can only increment `fine_y` then there's nothing else to do.
+            return;
+        }
 
-            // Reset fine y offset
-            self.vram_address.set_fine_y(0);
+        // If we have gone beyond the height of a row, we need to
+        // increment the row, potentially wrapping into neighbouring
+        // vertical nametables. Dont forget however, the bottom two rows
+        // do not contain tile information. The `coarse_y` offset is used
+        // to identify which row of the nametable we want, and the fine
+        // y offset is the specific "scanline"
 
-            // Check if we need to swap vertical nametable targets
-            if self.vram_address.coarse_y() == 29 {
-                // We do, so reset coarse y offset
-                self.vram_address.set_coarse_y(0);
-                // And flip the target nametable bit
-                self.vram_address.set_nametable_y(!self.vram_address.nametable_y());
-            }
-            else if self.vram_address.coarse_y() == 31 {
-                // In case the pointer is in the attribute memory, we
-                // just wrap around the current nametable
-                self.vram_address.set_coarse_y(0);
-            }
-            else {
-                // None of the above boundary/wrapping conditions apply
-                // so just increment the coarse y offset
+        // Reset fine y offset
+        self.vram_address.set_fine_y(0);
+
+        // Check if we need to swap vertical nametable targets
+        match self.vram_address.coarse_y() { 
+            0..29 => {
+                // We're not at the attribute boundry, so just increment as normal.
                 self.vram_address.set_coarse_y(self.vram_address.coarse_y() + 1);
-            }
+            },
+
+            29 => {
+                // This is the last row of tile data before we enter into attribute memory.
+                // We have to reset `course_y`
+                self.vram_address.set_coarse_y(0);
+                
+                // ...and "carry" by flipping the nametable bit
+                self.vram_address.set_nametable_y(!self.vram_address.nametable_y());
+            },
+            
+            cy @ 30..=31 => {
+                // I am almost certain this never happens, but just in case it does,
+                // I'm gonna set it to 0. This could perhaps stem from a bug
+                // or something weird I don't know about.
+                self.vram_address.set_coarse_y(0);
+
+                warn!("Somehow `course_y == {cy} and this should never happen.");
+            },
+            
+            32.. => unreachable!("The value from `self.vram_address.coarse_y()` is a `B5` converted to u8 so it can't be `>=32`.")
         }
     }
 
-    // Transfer the temporarily stored horizontal nametable access information
-    // into the "pointer". Note that fine x scrolling is not part of the "pointer"
-    // addressing mechanism    
+    // The CPU can write to PPU's vram address. However, in order not to mess with rendering,
+    // this write is delayed, by storing it in so-called `tram_address`.
+    // This funciton is used for transferint the x values of that address
+    // Note that fine x scrolling is **NOT** part of the "pointer"
     fn transfer_address_x(&mut self) {
-        // Ony if rendering is enabled
         if self.mask.render_background() || self.mask.render_sprites() {
             self.vram_address.set_nametable_x(self.tram_address.nametable_x());
             self.vram_address.set_coarse_x(self.tram_address.coarse_x());
         }
     }
     
-    // Transfer the temporarily stored vertical nametable access information
-    // into the "pointer". Note that fine y scrolling is part of the "pointer"
-    // addressing mechanism 
+    // Similar to the function above, however not that this time the `fine_y` part of
+    // the address **IS** the part of the "pointer" 
     fn transfer_address_y(&mut self) {
-        // Ony if rendering is enabled
         if self.mask.render_background() || self.mask.render_sprites() {
             self.vram_address.set_fine_y(self.tram_address.fine_y());
             self.vram_address.set_nametable_y(self.tram_address.nametable_y());

@@ -63,7 +63,9 @@ impl Cartridge {
     }
     
     pub fn cpu_write(&mut self, address: u16, data: u8) {
-        self.prg_memory[self.mapper.map_cpu_write(address) as usize] = data;
+        if let Some(mapped_address) = self.mapper.map_cpu_write(address, data) {
+            self.prg_memory[mapped_address as usize] = data;
+        }
     }
     
     pub fn ppu_read(&self, address: u16) -> u8 {
@@ -71,7 +73,13 @@ impl Cartridge {
     }
     
     pub fn ppu_write(&mut self, address: u16, data: u8) {
-        self.chr_memory[self.mapper.map_ppu_write(address) as usize] = data;
+        if let Some(mapped_address) = self.mapper.map_ppu_write(address, data) {
+            self.chr_memory[mapped_address as usize] = data;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.mapper.reset();
     }
 }
 

@@ -11,7 +11,7 @@ pub struct NES {
     dma_proper_clock_cycle_reached: bool,
     dma_data: u8,
     dma_address: u8,
-    oam_debug_copy: OAM,
+    oam_debug_copy: OAM, // todo: remove, this is no longer important
 
 
     // debug stuff
@@ -44,28 +44,8 @@ impl NES {
         
         // PPU clock is 3x faster than CPU clock
         if self.clock_count % 3 == 0 {
-            // todo: HOLY FUCK that's ugly, please change this.
-            if self.cpu.dma_transfer {
-                if !self.dma_proper_clock_cycle_reached {
-                    if self.clock_count % 2 != 0 {
-                        self.dma_proper_clock_cycle_reached = true;
-                    }
-                } else {
-                    if self.clock_count % 2 == 0 {
-                        self.dma_data = self.cpu.read(glue_u8s(self.cpu.dma_page, self.dma_address), true);
-                    } else {
-                        self.cpu.ppu.oam[self.dma_address] = self.dma_data;
-                       
-                        self.dma_address = self.dma_address.wrapping_add(1);
-
-                        if self.dma_address == 0x00 {
-                            self.cpu.dma_transfer = false;
-                            self.dma_proper_clock_cycle_reached = false;
-                            self.oam_debug_copy = self.cpu.ppu.oam.clone();
-                        }
-                    }
-
-                }
+            if self.cpu.dma_in_progress {
+                self.dma_transfer();
             } else {
                 self.cpu.clock();
             }
@@ -77,6 +57,33 @@ impl NES {
         }
 
         self.clock_count += 1;
+    }
+
+    fn dma_transfer(&mut self) {
+        // We have to start the transfer on the even cycle, but not one the very first even one.
+        // Early return if we haven't yet reached that cycle
+        if !self.dma_proper_clock_cycle_reached {
+            if self.clock_count % 2 != 0 {
+                self.dma_proper_clock_cycle_reached = true;
+            }
+
+            return;
+        }
+        
+        if self.clock_count % 2 == 0 {
+            self.dma_data = self.cpu.read(glue_u8s(self.cpu.dma_page, self.dma_address), true);
+        } else {
+            self.cpu.ppu.oam[self.dma_address] = self.dma_data;
+            
+            self.dma_address = self.dma_address.wrapping_add(1);
+
+            if self.dma_address == 0x00 { // `== 0x00` means we wrapped around to the start.
+                self.cpu.dma_in_progress = false;
+                self.dma_proper_clock_cycle_reached = false;
+                self.oam_debug_copy = self.cpu.ppu.oam.clone();
+            }
+        }
+
     }
 }
 

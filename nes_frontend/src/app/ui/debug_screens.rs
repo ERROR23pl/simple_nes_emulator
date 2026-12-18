@@ -89,7 +89,7 @@ impl crate::App {
             .id("program_state".into())
             .resizable(true)
             .show(ctx, |ui| {
-                ui.label(format!("DMA happening: {}", nes.cpu.dma_transfer));
+                ui.label(format!("DMA happening: {}", nes.cpu.dma_in_progress));
                 ui.separator();
 
                 ui.label(format!("nes cycle count: {}", nes.clock_count()));

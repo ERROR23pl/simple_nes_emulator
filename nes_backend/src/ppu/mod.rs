@@ -23,7 +23,7 @@ pub struct PPU {
     // Object Attribute Memory (OAM, used for sprites AKA foreground graphics)
     pub oam: OAM,
     pub oam_address: u8,
-    scanline_sprites: OamCandidates,
+    scanline_sprites_queue: OamCandidates,
 
     // helper variables for rendering
     helpers: RenderingHelpers,    
@@ -38,7 +38,7 @@ impl Default for PPU {
 
             oam: OAM::default(),
             oam_address: 0,
-            scanline_sprites: OamCandidates::default(),
+            scanline_sprites_queue: OamCandidates::default(),
 
             helpers: RenderingHelpers::default(),
         }
@@ -104,7 +104,6 @@ impl PPU {
         }
     }
 
-
     pub fn write(&mut self, address: u16, data: u8, cartridge: &mut Cartridge) {
         match address {
             // pattern memory
@@ -168,8 +167,8 @@ impl PPU {
 #[derive(Default)]
 pub struct RenderingHelpers {
     // overall rendering state
-    scanline: i16,
     cycle: u16,
+    scanline: i16,
     pub frame_complete: bool,
     pub nmi: bool,
 
@@ -187,6 +186,6 @@ pub struct RenderingHelpers {
     // foreground rendering
     sprite_shifter_lo: [u8; 8],
     sprite_shifter_hi: [u8; 8],
-    sprite_zero_hit_possible: bool,
+    // sprite_zero_hit_possible: bool,
     sprite_zero_being_rendered: bool,
 }
